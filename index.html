@@ -14,7 +14,7 @@
 <body>
     <div id="info">
         <h1>Resonant Barrier Probe</h1>
-        <p>3D Concept Model<br>Class C mock | Residual-honest<br>Diagnostic only | Not a medical device<br>Drag to rotate • Pinch to zoom</p>
+        <p>3D Concept Model<br>Class C mock | Residual-honest<br>Diagnostic only | Not a medical device<br>Auto-rotating • Drag to control • Pinch to zoom</p>
     </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script>
@@ -76,10 +76,12 @@
         camera.position.set(0, 2, 12);
         camera.lookAt(0, 2, 0);
 
-        // Simple orbit controls (touch-friendly)
+        // Auto-rotate + manual control
+        let autoRotate = true;
         let isDragging = false;
         let previousX = 0, previousY = 0;
-        renderer.domElement.addEventListener('touchstart', e => { isDragging = true; previousX = e.touches[0].clientX; previousY = e.touches[0].clientY; });
+
+        renderer.domElement.addEventListener('touchstart', e => { isDragging = true; autoRotate = false; previousX = e.touches[0].clientX; previousY = e.touches[0].clientY; });
         renderer.domElement.addEventListener('touchmove', e => {
             if (!isDragging) return;
             const deltaX = e.touches[0].clientX - previousX;
@@ -89,10 +91,13 @@
             previousX = e.touches[0].clientX;
             previousY = e.touches[0].clientY;
         });
-        renderer.domElement.addEventListener('touchend', () => isDragging = false);
+        renderer.domElement.addEventListener('touchend', () => { isDragging = false; setTimeout(() => autoRotate = true, 3000); });
 
         function animate() {
             requestAnimationFrame(animate);
+            if (autoRotate) {
+                scene.rotation.y += 0.008;
+            }
             renderer.render(scene, camera);
         }
         animate();
