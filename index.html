@@ -8,21 +8,45 @@
         body { margin: 0; background: #0a0a0a; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
         #info { position: absolute; top: 20px; left: 20px; z-index: 10; font-size: 14px; opacity: 0.8; }
         #info h1 { margin: 0 0 8px; font-size: 18px; }
-        canvas { display: block; }
+        canvas { display: block; touch-action: none; cursor: grab; }
+        canvas:active { cursor: grabbing; }
+        #note { position: absolute; left: 20px; bottom: 20px; z-index: 10; font-size: 14px; opacity: 0.85; max-width: 22rem; }
+        #note[hidden] { display: none; }
     </style>
 </head>
 <body>
     <div id="info">
         <h1>Resonant Barrier Probe</h1>
-        <p>3D Concept Model<br>Class C mock | Residual-honest<br>Diagnostic only | Not a medical device<br>Auto-rotating • Drag to control • Pinch to zoom</p>
+        <p>3D Concept Model<br>Class C mock | Residual-honest<br>Diagnostic only | Not a medical device<br><span id="motion">Auto-rotating</span> • Drag to control • Pinch or scroll to zoom</p>
     </div>
+    <p id="note" role="status" hidden></p>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script>
+        // Render-loop hygiene, pointer/pinch controls and fallbacks added 2026-12-15 (coil gather n=5).
+        // Pinch zoom follows the two-pointer distance-ratio pattern of three.js OrbitControls
+        // (_handleTouchMoveDolly), https://github.com/mrdoob/three.js/blob/ede1556b8c9f2f5332fa8ccf9be2254db3b54d93/examples/jsm/controls/OrbitControls.js
+        // three.js: MIT License, Copyright (c) 2010-2026 three.js authors. See CREDITS.md.
+        const note = document.getElementById('note');
+        const motionLabel = document.getElementById('motion');
+        function showNote(text) { note.textContent = text; note.hidden = !text; }
+
+        let renderer = null;
+        if (typeof THREE === 'undefined') {
+            showNote('The 3D library did not load (offline or blocked CDN). Reload when online to view the model.');
+        } else {
+            try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
+            catch (err) { showNote('WebGL is not available in this browser, so the 3D model cannot be shown.'); }
+        }
+
+        if (renderer) {
         const scene = new THREE.Scene();
         const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        // Cap pixel ratio at 2: 3x phone screens otherwise render 2.25x the pixels for no visible gain.
+        const maxPixelRatio = 2;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
         renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.domElement.setAttribute('role', 'img');
+        renderer.domElement.setAttribute('aria-label', 'Rotating 3D concept model of the Resonant Barrier Probe: dark cylindrical handle, wider head with a ring accent, soft rounded tip and a small green display window.');
         document.body.appendChild(renderer.domElement);
 
         // Lighting – studio style
@@ -75,38 +99,117 @@
 
         camera.position.set(0, 2, 12);
         camera.lookAt(0, 2, 0);
+        const target = new THREE.Vector3(0, 2, 0);
+        const minDist = 5, maxDist = 30;
+        function zoomBy(factor) {
+            const offset = camera.position.clone().sub(target);
+            const d = Math.min(maxDist, Math.max(minDist, offset.length() * factor));
+            camera.position.copy(target).add(offset.setLength(d));
+        }
 
-        // Auto-rotate + manual control
+        // Motion preference: no auto-rotate when the OS asks for reduced motion (followed live).
+        const reduceMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+        let prefersReduced = !!(reduceMotion && reduceMotion.matches);
+        function updateMotionLabel() { motionLabel.textContent = prefersReduced ? 'Auto-rotate off (Reduce Motion)' : 'Auto-rotating'; }
+        updateMotionLabel();
+        if (reduceMotion) {
+            const onPref = e => { prefersReduced = e.matches; updateMotionLabel(); syncLoop(); requestRender(); };
+            if (reduceMotion.addEventListener) reduceMotion.addEventListener('change', onPref);
+            else if (reduceMotion.addListener) reduceMotion.addListener(onPref);
+        }
+
+        // Auto-rotate + manual control (pointer events: mouse, touch and pen)
         let autoRotate = true;
-        let isDragging = false;
-        let previousX = 0, previousY = 0;
-
-        renderer.domElement.addEventListener('touchstart', e => { isDragging = true; autoRotate = false; previousX = e.touches[0].clientX; previousY = e.touches[0].clientY; });
-        renderer.domElement.addEventListener('touchmove', e => {
-            if (!isDragging) return;
-            const deltaX = e.touches[0].clientX - previousX;
-            const deltaY = e.touches[0].clientY - previousY;
-            scene.rotation.y += deltaX * 0.01;
-            scene.rotation.x += deltaY * 0.005;
-            previousX = e.touches[0].clientX;
-            previousY = e.touches[0].clientY;
+        let resumeTimer = 0;
+        const pointers = new Map();
+        let pinchStart = 0;
+        function pinchDistance() {
+            const [a, b] = [...pointers.values()];
+            const dx = a.x - b.x, dy = a.y - b.y;
+            return Math.sqrt(dx * dx + dy * dy);
+        }
+        const el = renderer.domElement;
+        el.addEventListener('pointerdown', e => {
+            el.setPointerCapture(e.pointerId);
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            autoRotate = false;
+            clearTimeout(resumeTimer);
+            syncLoop();
+            if (pointers.size === 2) pinchStart = pinchDistance();
         });
-        renderer.domElement.addEventListener('touchend', () => { isDragging = false; setTimeout(() => autoRotate = true, 3000); });
-
-        function animate() {
-            requestAnimationFrame(animate);
-            if (autoRotate) {
-                scene.rotation.y += 0.008;
+        el.addEventListener('pointermove', e => {
+            const prev = pointers.get(e.pointerId);
+            if (!prev) return;
+            const cur = { x: e.clientX, y: e.clientY };
+            pointers.set(e.pointerId, cur);
+            if (pointers.size === 1) {
+                scene.rotation.y += (cur.x - prev.x) * 0.01;
+                scene.rotation.x += (cur.y - prev.y) * 0.005;
+            } else if (pointers.size === 2 && pinchStart > 0) {
+                const d = pinchDistance();
+                if (d > 0) zoomBy(pinchStart / d);
+                pinchStart = d;
             }
+            requestRender();
+        });
+        function endPointer(e) {
+            pointers.delete(e.pointerId);
+            if (pointers.size < 2) pinchStart = 0;
+            if (pointers.size === 0) {
+                clearTimeout(resumeTimer);
+                resumeTimer = setTimeout(() => { autoRotate = true; syncLoop(); }, 3000);
+            }
+        }
+        el.addEventListener('pointerup', endPointer);
+        el.addEventListener('pointercancel', endPointer);
+        el.addEventListener('wheel', e => {
+            e.preventDefault();
+            zoomBy(Math.pow(0.95, -Math.sign(e.deltaY)));
+            requestRender();
+        }, { passive: false });
+
+        // Render loop: runs only while visible, the GL context is alive and something animates;
+        // otherwise frames are drawn on demand (interaction, resize).
+        let contextLost = false;
+        let renderQueued = false;
+        function frame() {
+            if (autoRotate && !prefersReduced) scene.rotation.y += 0.008;
             renderer.render(scene, camera);
         }
-        animate();
+        function requestRender() {
+            // When auto-rotate is off the loop may be stopped; draw one frame on demand.
+            if (renderQueued || contextLost) return;
+            renderQueued = true;
+            requestAnimationFrame(() => { renderQueued = false; renderer.render(scene, camera); });
+        }
+        function syncLoop() {
+            const run = !document.hidden && !contextLost && autoRotate && !prefersReduced;
+            renderer.setAnimationLoop(run ? frame : null);
+        }
+        document.addEventListener('visibilitychange', () => { syncLoop(); if (!document.hidden) requestRender(); });
+        el.addEventListener('webglcontextlost', e => {
+            e.preventDefault();
+            contextLost = true;
+            syncLoop();
+            showNote('The graphics context was lost. It will come back on its own; reload if it does not.');
+        });
+        el.addEventListener('webglcontextrestored', () => {
+            contextLost = false;
+            showNote('');
+            syncLoop();
+            requestRender();
+        });
+        syncLoop();
+        requestRender(); // first frame even when auto-rotate is off (Reduce Motion)
 
         window.addEventListener('resize', () => {
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
             renderer.setSize(window.innerWidth, window.innerHeight);
+            requestRender();
         });
+        }
     </script>
 </body>
 </html>
